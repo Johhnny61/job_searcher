@@ -1,0 +1,21 @@
+# fly.toml app configuration file generated for job-searcher-ryed6a on 2026-11-28T17:17:35Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'job-searcher-ryed6a'
+primary_region = 'fra'
+
+[build]
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
+
+[[vm]]
+  memory = '1gb'
+  cpu_kind = 'shared'
+  cpus = 1
