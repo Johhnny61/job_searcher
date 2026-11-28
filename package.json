@@ -1,0 +1,18 @@
+{
+  "name": "tg-work-searcher",
+  "version": "1.0.0",
+  "description": "Telegram Userbot for monitoring freelance chats, filtering vacancies with Gemini AI, and sending safe personalized cover letters.",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "auth": "node index.js --auth"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "telegram": "^2.26.22"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
