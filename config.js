@@ -136,7 +136,7 @@ export function loadConfig({ authOnly = false } = {}) {
     rejectedThreadId,
 
     geminiApiKey,
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash',
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash-lite',
     portfolioUrl: process.env.PORTFOLIO_URL?.trim() || 'https://github.com/your-username',
 
     port: parseIntEnv(process.env.PORT, 3000, 'PORT'),

@@ -21,21 +21,100 @@ const STOP_WORDS = [
   'услуги программиста',
   'мое портфолио',
   'резюме',
+  'бесплатный вебинар',
+  'бесплатный мастер-класс',
+  'запись на курс',
+  'старт курса',
+  'скидка на курс',
+  'обучение с нуля',
+  'научись зарабатывать',
+  'марафон по',
 ];
 
+const NICHE_KEYWORDS = [
+  'сайт',
+  'лендинг',
+  'лэндинг',
+  'верст',
+  'бот',
+  'telegram',
+  'телеграм',
+  'тг',
+  'приложен',
+  'mini app',
+  'webapp',
+  'web app',
+  'редакт',
+  'копирайт',
+  'текст',
+  'стать',
+  'frontend',
+  'backend',
+  'fullstack',
+  'фуллстек',
+  'фронтенд',
+  'бэкенд',
+  'разработ',
+  'скрипт',
+  'парсер',
+  'интеграц',
+  'crm',
+  'amocrm',
+  'амоцрм',
+  'bitrix',
+  'битрикс',
+  'эквайринг',
+  'оплат',
+  'нейросет',
+  'openai',
+  'gemini',
+  'claude',
+  'автоматиз',
+  'react',
+  'node.js',
+  'nodejs',
+  'javascript',
+  'html',
+  'css',
+  'vps',
+  'docker',
+  'seo',
+];
+
+const LINK_REGEX = /(?:https?:\/\/|t\.me\/)\S+/gi;
+const MAX_LINKS_ALLOWED = 3;
+
 /**
- * Checks whether normalized text contains any self-promotion stop-words.
- * @param {string} text
+ * Checks whether normalized text contains any self-promotion/course-spam stop-words.
+ * @param {string} normalizedText
  * @returns {string | null} Matched stop-word or null
  */
-function findStopWord(text) {
-  const normalized = normalizeText(text);
+function findStopWord(normalizedText) {
   for (const word of STOP_WORDS) {
-    if (normalized.includes(word)) {
+    if (normalizedText.includes(word)) {
       return word;
     }
   }
   return null;
+}
+
+/**
+ * Checks whether normalized text contains at least one niche keyword root.
+ * @param {string} normalizedText
+ * @returns {boolean}
+ */
+function hasNicheKeyword(normalizedText) {
+  return NICHE_KEYWORDS.some((kw) => normalizedText.includes(kw));
+}
+
+/**
+ * Counts URLs / t.me links in text to filter out digests and link-spam.
+ * @param {string} text
+ * @returns {number}
+ */
+function countLinks(text) {
+  const matches = text.match(LINK_REGEX);
+  return matches ? matches.length : 0;
 }
 
 /**
@@ -188,10 +267,18 @@ async function handleVacancyMessage({
     return false;
   }
 
-  // 4. Stop-words check (self-promotion filter)
-  const matchedStopWord = findStopWord(text);
+  // 4. Stop-words, link-digest, and niche-keywords check (before calling Gemini)
+  const normalized = normalizeText(text);
+  const matchedStopWord = findStopWord(normalized);
   if (matchedStopWord) {
-    console.log(`[Filter] Пропущено по стоп-слову ("${matchedStopWord}") в чате "${chatMeta.title}"`);
+    return false;
+  }
+
+  if (countLinks(text) > MAX_LINKS_ALLOWED) {
+    return false;
+  }
+
+  if (!hasNicheKeyword(normalized)) {
     return false;
   }
 
@@ -309,8 +396,6 @@ async function scanTargetChatsHistory({
           });
           if (usedAi) {
             aiCalls += 1;
-            // Gentle pacing to avoid Gemini rate-limit spikes on startup
-            await new Promise((r) => setTimeout(r, 1200));
           }
         } catch (err) {
           console.error(`[History] Ошибка анализа сообщения ${message?.id} в "${chatMeta.title}":`, err.message);

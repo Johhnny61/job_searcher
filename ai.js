@@ -1,5 +1,13 @@
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
+const MIN_REQUEST_INTERVAL_MS = 4800;
+const RETRY_429_DELAY_MS = 18_000;
+
+let aiQueue = Promise.resolve();
+let lastAiCallFinishedAt = 0;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -75,13 +83,45 @@ function buildSystemPrompt(portfolioUrl) {
 }
 
 /**
- * Analyzes a Telegram post with Google Gemini and returns a structured decision.
+ * Executes the HTTP request to Gemini API with a single 429 retry after 18s.
+ * @param {string} endpoint
+ * @param {object} payload
+ * @returns {Promise<any>}
+ */
+async function fetchGeminiWithRetry(endpoint, payload) {
+  const send = () =>
+    fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30_000),
+    });
+
+  let response = await send();
+
+  if (response.status === 429) {
+    console.warn(`[AI] Получен 429 (Rate Limit) от Gemini API. Пауза ${RETRY_429_DELAY_MS / 1000}с и повтор...`);
+    await sleep(RETRY_429_DELAY_MS);
+    response = await send();
+  }
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => '');
+    throw new Error(`Gemini API HTTP ${response.status}: ${errorBody.slice(0, 400)}`);
+  }
+
+  return response.json();
+}
+
+/**
+ * Analyzes a Telegram post with Google Gemini via a rate-limited sequential queue
+ * (4.8s minimum spacing between requests, ~12-13 RPM max) and returns structured JSON.
  * @param {object} params
  * @param {string} params.text
  * @param {object} params.config
  * @returns {Promise<{ is_vacancy: boolean, is_relevant: boolean, target_username: string | null, reason: string, cover_letter: string }>}
  */
-export async function analyzeVacancy({ text, config }) {
+export function analyzeVacancy({ text, config }) {
   const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(config.geminiModel)}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
 
   const payload = {
@@ -105,46 +145,49 @@ export async function analyzeVacancy({ text, config }) {
     },
   };
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(30_000),
+  const task = aiQueue.then(async () => {
+    const elapsed = Date.now() - lastAiCallFinishedAt;
+    if (lastAiCallFinishedAt > 0 && elapsed < MIN_REQUEST_INTERVAL_MS) {
+      await sleep(MIN_REQUEST_INTERVAL_MS - elapsed);
+    }
+
+    try {
+      const data = await fetchGeminiWithRetry(endpoint, payload);
+      const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (!rawJson) {
+        const finishReason = data?.candidates?.[0]?.finishReason || 'unknown';
+        throw new Error(`Gemini API returned empty content (finishReason=${finishReason})`);
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch (err) {
+        throw new Error(`Failed to parse Gemini JSON: ${err.message}. Raw: ${rawJson.slice(0, 300)}`);
+      }
+
+      let targetUsername = null;
+      if (typeof parsed.target_username === 'string') {
+        const cleaned = parsed.target_username.trim();
+        if (cleaned && /^@?[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
+          targetUsername = cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+        }
+      }
+
+      return {
+        is_vacancy: Boolean(parsed.is_vacancy),
+        is_relevant: Boolean(parsed.is_relevant),
+        target_username: targetUsername,
+        reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
+        cover_letter: typeof parsed.cover_letter === 'string' ? parsed.cover_letter.trim() : '',
+      };
+    } finally {
+      lastAiCallFinishedAt = Date.now();
+    }
   });
 
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => '');
-    throw new Error(`Gemini API HTTP ${response.status}: ${errorBody.slice(0, 400)}`);
-  }
-
-  const data = await response.json();
-  const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-  if (!rawJson) {
-    const finishReason = data?.candidates?.[0]?.finishReason || 'unknown';
-    throw new Error(`Gemini API returned empty content (finishReason=${finishReason})`);
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(rawJson);
-  } catch (err) {
-    throw new Error(`Failed to parse Gemini JSON: ${err.message}. Raw: ${rawJson.slice(0, 300)}`);
-  }
-
-  let targetUsername = null;
-  if (typeof parsed.target_username === 'string') {
-    const cleaned = parsed.target_username.trim();
-    if (cleaned && /^@?[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
-      targetUsername = cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
-    }
-  }
-
-  return {
-    is_vacancy: Boolean(parsed.is_vacancy),
-    is_relevant: Boolean(parsed.is_relevant),
-    target_username: targetUsername,
-    reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
-    cover_letter: typeof parsed.cover_letter === 'string' ? parsed.cover_letter.trim() : '',
-  };
+  // Keep queue alive even if one request fails
+  aiQueue = task.catch(() => {});
+  return task;
 }
