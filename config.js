@@ -136,7 +136,7 @@ export function loadConfig({ authOnly = false } = {}) {
     rejectedThreadId,
 
     geminiApiKey,
-    geminiModels: (process.env.GEMINI_MODELS?.trim() || 'gemini-3.5-flash,gemini-3.5-flash-lite')
+    geminiModels: (process.env.GEMINI_MODELS?.trim() || 'gemma-4-26b-a4b-it,gemini-flash-lite-latest,gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.6-flash')
       .split(',')
       .map((m) => m.replace(/['"\s]/g, '').replace(/^models\//, ''))
       .filter(Boolean),
