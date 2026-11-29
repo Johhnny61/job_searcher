@@ -138,7 +138,7 @@ export function loadConfig({ authOnly = false } = {}) {
     geminiApiKey,
     geminiModels: (process.env.GEMINI_MODELS?.trim() || 'gemini-3.5-flash,gemini-3.5-flash-lite')
       .split(',')
-      .map((m) => m.trim())
+      .map((m) => m.replace(/['"\s]/g, '').replace(/^models\//, ''))
       .filter(Boolean),
     // Legacy single-model field kept for reference but not used in ai.js
     geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash',

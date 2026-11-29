@@ -234,7 +234,7 @@ async function fetchWithRoundRobin(apiKey, payload, portfolioUrl) {
 
     if (status === 429 || status === 503) {
       console.warn(`[AI] Модель "${modelName}" вернула ${status}. Переключаемся на следующую...`);
-      lastError = new Error(`HTTP ${status} от "${modelName}": ${bodyText.slice(0, 200)}`);
+      lastError = new Error(`Gemini API HTTP ${status} [model=${modelName}]: ${bodyText.slice(0, 200)}`);
 
       if (attempts >= pool.models.length && !exhausted) {
         // All models tried — wait and do one final retry from current
@@ -253,7 +253,7 @@ async function fetchWithRoundRobin(apiKey, payload, portfolioUrl) {
       continue;
     }
 
-    throw new Error(`Gemini API HTTP ${status} от "${modelName}": ${bodyText.slice(0, 400)}`);
+    throw new Error(`Gemini API HTTP ${status} [model=${modelName}]: ${bodyText.slice(0, 400)}`);
   }
 
   throw lastError || new Error('[AI] Все попытки исчерпаны, анализ не выполнен.');
