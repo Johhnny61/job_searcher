@@ -1,12 +1,60 @@
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-const MIN_REQUEST_INTERVAL_MS = 4800;
-const RETRY_429_DELAY_MS = 18_000;
+// Minimum pause between consecutive AI requests (ms). With 2 models this gives ~20-24 RPM total.
+const QUEUE_INTERVAL_MS = 2700;
 
-let aiQueue = Promise.resolve();
-let lastAiCallFinishedAt = 0;
+// Delay before retrying when ALL models in the pool are exhausted (429/503)
+const ALL_EXHAUSTED_PAUSE_MS = 25_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Mutable Round-Robin model pool.
+ * Populated lazily on first analyzeVacancy call with config.geminiModels.
+ */
+const pool = {
+  /** @type {string[]} */
+  models: [],
+  currentIndex: 0,
+
+  /** Initializes the pool from the config once. */
+  init(geminiModels) {
+    if (this.models.length === 0) {
+      this.models = [...geminiModels];
+      console.log(`[AI] Пул моделей Gemini: [${this.models.join(', ')}]`);
+    }
+  },
+
+  /** Returns the next model name in Round-Robin order. */
+  next() {
+    if (this.models.length === 0) throw new Error('[AI] Пул моделей пуст — нет доступных моделей Gemini.');
+    this.currentIndex = (this.currentIndex + 1) % this.models.length;
+    return this.models[this.currentIndex];
+  },
+
+  /** Returns the current model without advancing the index. */
+  current() {
+    if (this.models.length === 0) throw new Error('[AI] Пул моделей пуст.');
+    return this.models[this.currentIndex % this.models.length];
+  },
+
+  /** Removes a broken model (e.g. 404) from the active pool. */
+  remove(modelName) {
+    const idx = this.models.indexOf(modelName);
+    if (idx !== -1) {
+      this.models.splice(idx, 1);
+      // Keep currentIndex in bounds
+      if (this.currentIndex >= this.models.length && this.models.length > 0) {
+        this.currentIndex = 0;
+      }
+      console.warn(`[AI] Модель "${modelName}" удалена из пула. Осталось: [${this.models.join(', ')}]`);
+    }
+  },
+};
+
+// Sequential Promise-chain queue to enforce QUEUE_INTERVAL_MS between requests.
+let aiQueue = Promise.resolve();
+let lastCallFinishedAt = 0;
 
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -22,7 +70,7 @@ const RESPONSE_SCHEMA = {
     target_username: {
       type: 'STRING',
       nullable: true,
-      description: 'Another contact @username mentioned in the post for replies (e.g. "@manager"), or null if none.',
+      description: 'Another contact @username mentioned in the post for replies, or null if none.',
     },
     reason: {
       type: 'STRING',
@@ -30,7 +78,7 @@ const RESPONSE_SCHEMA = {
     },
     cover_letter: {
       type: 'STRING',
-      description: 'Short, lively, personalized cover letter (3-5 sentences) in Russian with portfolio link and call to discuss details. Empty string if not relevant.',
+      description: 'Short personalized cover letter (3-5 sentences) in Russian with portfolio link. Empty string if not relevant.',
     },
   },
   required: ['is_vacancy', 'is_relevant', 'target_username', 'reason', 'cover_letter'],
@@ -44,90 +92,186 @@ const RESPONSE_SCHEMA = {
 function buildSystemPrompt(portfolioUrl) {
   return `Ты — ассистент разработчика Жедигера, который фильтрует заказы из биржевых Telegram-чатов и готовит черновик отклика в личные сообщения.
 
-Профиль исполнителя (на основе CV и компетенций):
+Профиль исполнителя (на основе CV):
 - Имя: Жедигер, Fullstack-разработчик и менеджер проектов.
 - Стек и направления:
   • Веб-разработка: сайты от лендингов до сложных проектов с БД, веб-приложения (JavaScript, Node.js, React, HTML5/CSS3).
   • Telegram: боты и Telegram Mini Apps / Web Apps (магазины, сервисы записи, личные кабинеты, приём платежей).
   • AI-интеграции: подключение OpenAI, Claude, Gemini API к ботам и сайтам (консультанты по базе знаний, генерация контента, автоматизация поддержки).
-  • CRM: интеграции с AmoCRM, Bitrix24 и Google Таблицами.
+  • Платежи и CRM: эквайринг (MBank, Optima, PayBox, Stripe, ЮKassa, криптоплатежи), интеграции с AmoCRM, Bitrix24 и Google Таблицами.
   • Парсинг и автоматизация: скрипты сбора цен/товаров, мониторинг, автопостинг.
   • Деплой и поддержка: настройка VPS, Docker, CI/CD, домены, SSL, оптимизация скорости (PageSpeed), техподдержка.
   • Тексты и SEO: редактура, наполнение сайтов под ключ, базовая SEO-структура (мета-теги, заголовки, тексты для лендингов).
-- Реальный опыт (упоминай только то, что подходит к конкретной задаче, без перечисления всего резюме):
+- Реальный опыт (упоминай только то, что подходит к конкретной задаче):
   • Спроектировал и разработал более 20 веб-сайтов разной сложности.
-  • Сделал 3 полноценных Telegram-бота для автоматизации бизнес-процессов (швейная индустрия, отдел продаж) + внедрял CRM и IP-телефонию.
-  • Интегрировал AI-инструменты в рабочие процессы для автоматизации рутины.
-  • Есть опыт управления отделом продаж и проектами (понимает бизнес-задачи, а не только код).
-- Языки: русский (родной), английский (C1/C2), польский (свободно), кыргызский (родной).
+  • Сделал 3 Telegram-бота для автоматизации бизнес-процессов + внедрял CRM и IP-телефонию.
+  • Интегрировал AI-инструменты в рабочие процессы.
+  • Опыт управления отделом продаж и проектами.
+- Языки: русский (родной), английский (C1/C2), польский, кыргызский.
 - Портфолио: ${portfolioUrl}
 
 Твоя задача — проанализировать сообщение и вернуть строгий JSON по схеме:
-1. is_vacancy (boolean): true, только если это реальный заказ или поиск исполнителя на конкретную задачу/проект. Реклама, курсы, самореклама других фрилансеров, мемы, оффтоп — false.
-2. is_relevant (boolean): true, если задача подходит под стек и опыт исполнителя (сайты, лендинги, веб-приложения, БД, Telegram-боты, Mini Apps, AI-боты/агенты, подключение платежей, интеграции с AmoCRM/Bitrix24/Google Sheets, парсинг, автоматизация, настройка VPS/Docker/SSL/PageSpeed, техподдержка, редактура/SEO-наполнение текстов). Если ищут дизайнера интерьеров, таргетолога, видеомонтажёра, 1С-ника, мобильщика под нативный iOS/Android без веба — false.
-3. target_username (string | null): если в тексте поста явно указан другой контакт для отклика (например "писать @username"), верни его в формате "@username". Иначе null.
-4. reason (string): краткая причина решения (1 предложение на русском).
-5. cover_letter (string): если is_vacancy === true и is_relevant === true, напиши отклик от первого лица (от Жедигера) на том же языке, на котором написана вакансия (обычно русский, или английский если пост на английском). Если вакансия нерелевантна — верни "".
+1. is_vacancy (boolean): true, только если это реальный заказ или поиск исполнителя. Реклама, курсы, самореклама, мемы, оффтоп — false.
+2. is_relevant (boolean): true, если задача подходит под стек (сайты, лендинги, веб-приложения, БД, Telegram-боты, Mini Apps, AI-боты, платежи, интеграции AmoCRM/Bitrix24/Google Sheets, парсинг, автоматизация, VPS/Docker/SSL/PageSpeed, техподдержка, редактура/SEO).
+3. target_username (string | null): контакт для отклика из поста или null.
+4. reason (string): 1 предложение на русском — причина решения.
+5. cover_letter (string): если is_vacancy && is_relevant — живой отклик от первого лица (3–4 предложения, без ИИ-штампов). Иначе "".
 
-ПРАВИЛА НАПИСАНИЯ ОТКЛИКА (КРИТИЧЕСКИ ВАЖНО — БЕЗ СЛЕДОВ ИИ):
-- Тон: скромный, спокойный, деловой и человеческий. Как обычный адекватный разработчик пишет в личку в Telegram. Не хвастайся, не продавай себя агрессивно, не пиши «я лучший/эксперт/гуру» и не упоминай руководящие должности, если задача чисто техническая.
-- Объём: 3–4 коротких естественных предложения. Без списков, без буллитов, без эмодзи.
-- ЗАПРЕЩЁННЫЕ ИИ-ШТАМПЫ И ОБОРОТЫ (никогда не используй):
-  • «Доброго времени суток», «Меня заинтересовал ваш проект/задача», «Отличная задача!», «С радостью помогу», «Буду рад сотрудничеству», «Готов приступить прямо сейчас», «Имею богатый/обширный опыт», «Индивидуальный подход», «Качественно и в срок», «Воплотить в жизнь», «Не просто X, а Y».
-  • Не используй длинные тире («—») для драматических пауз и не пиши идеально симметричные «вылизанные» фразы. Допускается обычная живая пунктуация (точки, запятые, вопрос в конце).
-- Структура отклика:
-  1) Короткое «Здравствуйте» / «Привет» (под стать тону поста) + сразу по сути задачи (покажи, что понял, что именно нужно сделать).
-  2) 1 спокойное предложение с релевантным опытом под эту задачу (без пафоса: например, «Делал похожих ботов на Node.js для автоматизации заявок и CRM» или «Есть опыт с такими сайтами на React, делал больше 20 проектов разной сложности»).
-  3) Естественная ссылка на портфолио: ${portfolioUrl} (например: «Примеры работ можно посмотреть здесь: ${portfolioUrl}»).
-  4) Короткий конкретный вопрос по задаче или спокойное предложение обсудить детали (например: «Если ещё актуально, подскажите, есть ли уже макет или ТЗ?»).`;
+ПРАВИЛА ОТКЛИКА (критически важно — без следов ИИ):
+- Тон: скромный, деловой, человеческий. Как обычный разработчик пишет в Telegram.
+- Объём: 3–4 коротких предложения. Без списков, буллитов, эмодзи.
+- ЗАПРЕЩЕНО: «Доброго времени суток», «Меня заинтересовал ваш проект», «Буду рад сотрудничеству», «Имею богатый опыт», «Индивидуальный подход», «Качественно и в срок», длинные тире «—».
+- Структура: 1) Приветствие + суть задачи. 2) 1 факт из релевантного опыта. 3) Ссылка: ${portfolioUrl}. 4) Простой вопрос по задаче.`;
 }
 
 /**
- * Executes the HTTP request to Gemini API with a single 429 retry after 18s.
- * @param {string} endpoint
+ * Sends one HTTP request to a specific Gemini model.
+ * @param {string} modelName
+ * @param {string} apiKey
  * @param {object} payload
- * @returns {Promise<any>}
+ * @returns {Promise<Response>}
  */
-async function fetchGeminiWithRetry(endpoint, payload) {
-  const send = () =>
-    fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(30_000),
-    });
-
-  let response = await send();
-
-  if (response.status === 429) {
-    console.warn(`[AI] Получен 429 (Rate Limit) от Gemini API. Пауза ${RETRY_429_DELAY_MS / 1000}с и повтор...`);
-    await sleep(RETRY_429_DELAY_MS);
-    response = await send();
-  }
-
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => '');
-    throw new Error(`Gemini API HTTP ${response.status}: ${errorBody.slice(0, 400)}`);
-  }
-
-  return response.json();
+function fetchModel(modelName, apiKey, payload) {
+  const url = `${GEMINI_API_BASE}/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30_000),
+  });
 }
 
 /**
- * Analyzes a Telegram post with Google Gemini via a rate-limited sequential queue
- * (4.8s minimum spacing between requests, ~12-13 RPM max) and returns structured JSON.
+ * Parses raw Gemini API response JSON into a structured vacancy analysis result.
+ * @param {object} data
+ * @returns {{ is_vacancy, is_relevant, target_username, reason, cover_letter }}
+ */
+function parseGeminiResponse(data) {
+  const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!rawJson) {
+    const finishReason = data?.candidates?.[0]?.finishReason || 'unknown';
+    throw new Error(`Gemini вернул пустой ответ (finishReason=${finishReason})`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(`Не удалось разобрать JSON от Gemini: ${err.message}. Raw: ${rawJson.slice(0, 300)}`);
+  }
+
+  let targetUsername = null;
+  if (typeof parsed.target_username === 'string') {
+    const cleaned = parsed.target_username.trim();
+    if (cleaned && /^@?[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
+      targetUsername = cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
+    }
+  }
+
+  return {
+    is_vacancy: Boolean(parsed.is_vacancy),
+    is_relevant: Boolean(parsed.is_relevant),
+    target_username: targetUsername,
+    reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
+    cover_letter: typeof parsed.cover_letter === 'string' ? parsed.cover_letter.trim() : '',
+  };
+}
+
+/**
+ * Executes a single Gemini request across the model pool using Round-Robin rotation.
+ * - On 429/503: switches to the next model immediately.
+ * - On 404: removes the model from the pool permanently.
+ * - If all models are exhausted: waits 25s and retries once from the beginning.
+ * @param {string} apiKey
+ * @param {object} payload
+ * @param {string} portfolioUrl
+ * @returns {Promise<{ result: object, modelUsed: string }>}
+ */
+async function fetchWithRoundRobin(apiKey, payload, portfolioUrl) {
+  const totalModels = pool.models.length;
+  if (totalModels === 0) throw new Error('[AI] Пул моделей пуст — нет доступных моделей Gemini.');
+
+  let attempts = 0;
+  let lastError = null;
+  let exhausted = false;
+
+  while (true) {
+    const modelName = exhausted ? pool.current() : pool.next();
+    attempts++;
+
+    // Rebuild system instruction for current portfolio URL in payload
+    payload.systemInstruction = {
+      parts: [{ text: buildSystemPrompt(portfolioUrl) }],
+    };
+
+    let response;
+    try {
+      response = await fetchModel(modelName, apiKey, payload);
+    } catch (err) {
+      lastError = err;
+      console.error(`[AI] Сетевая ошибка при запросе к "${modelName}": ${err.message}`);
+      if (attempts >= pool.models.length) break;
+      continue;
+    }
+
+    if (response.ok) {
+      const data = await response.json();
+      return { result: parseGeminiResponse(data), modelUsed: modelName };
+    }
+
+    const status = response.status;
+    const bodyText = await response.text().catch(() => '');
+
+    if (status === 404) {
+      console.warn(`[AI] Модель "${modelName}" недоступна (404), удаляем из пула. Ответ: ${bodyText.slice(0, 200)}`);
+      pool.remove(modelName);
+      if (pool.models.length === 0) {
+        throw new Error('[AI] Все модели в пуле возвращают 404 — пул пуст.');
+      }
+      attempts--;
+      continue;
+    }
+
+    if (status === 429 || status === 503) {
+      console.warn(`[AI] Модель "${modelName}" вернула ${status}. Переключаемся на следующую...`);
+      lastError = new Error(`HTTP ${status} от "${modelName}": ${bodyText.slice(0, 200)}`);
+
+      if (attempts >= pool.models.length && !exhausted) {
+        // All models tried — wait and do one final retry from current
+        console.warn(`[AI] Все ${pool.models.length} моделей вернули ${status}. Пауза ${ALL_EXHAUSTED_PAUSE_MS / 1000}с и одна повторная попытка...`);
+        await sleep(ALL_EXHAUSTED_PAUSE_MS);
+        exhausted = true;
+        attempts = 0;
+        continue;
+      }
+
+      if (exhausted) {
+        // Second full cycle — give up
+        break;
+      }
+
+      continue;
+    }
+
+    throw new Error(`Gemini API HTTP ${status} от "${modelName}": ${bodyText.slice(0, 400)}`);
+  }
+
+  throw lastError || new Error('[AI] Все попытки исчерпаны, анализ не выполнен.');
+}
+
+/**
+ * Analyzes a Telegram post via the Gemini model pool (Round-Robin + rate-limited queue).
+ * Compatible with the same return shape used by index.js, sender.js, and storage.js.
  * @param {object} params
  * @param {string} params.text
  * @param {object} params.config
  * @returns {Promise<{ is_vacancy: boolean, is_relevant: boolean, target_username: string | null, reason: string, cover_letter: string }>}
  */
 export function analyzeVacancy({ text, config }) {
-  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(config.geminiModel)}:generateContent?key=${encodeURIComponent(config.geminiApiKey)}`;
+  pool.init(config.geminiModels);
 
   const payload = {
-    systemInstruction: {
-      parts: [{ text: buildSystemPrompt(config.portfolioUrl) }],
-    },
+    // systemInstruction is injected per-call inside fetchWithRoundRobin
     contents: [
       {
         role: 'user',
@@ -139,55 +283,29 @@ export function analyzeVacancy({ text, config }) {
       },
     ],
     generationConfig: {
-      temperature: 0.3,
+      temperature: 0.2,
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
     },
   };
 
+  // Enqueue: enforce minimum gap between consecutive Gemini calls
   const task = aiQueue.then(async () => {
-    const elapsed = Date.now() - lastAiCallFinishedAt;
-    if (lastAiCallFinishedAt > 0 && elapsed < MIN_REQUEST_INTERVAL_MS) {
-      await sleep(MIN_REQUEST_INTERVAL_MS - elapsed);
+    const elapsed = Date.now() - lastCallFinishedAt;
+    if (lastCallFinishedAt > 0 && elapsed < QUEUE_INTERVAL_MS) {
+      await sleep(QUEUE_INTERVAL_MS - elapsed);
     }
 
     try {
-      const data = await fetchGeminiWithRetry(endpoint, payload);
-      const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-
-      if (!rawJson) {
-        const finishReason = data?.candidates?.[0]?.finishReason || 'unknown';
-        throw new Error(`Gemini API returned empty content (finishReason=${finishReason})`);
-      }
-
-      let parsed;
-      try {
-        parsed = JSON.parse(rawJson);
-      } catch (err) {
-        throw new Error(`Failed to parse Gemini JSON: ${err.message}. Raw: ${rawJson.slice(0, 300)}`);
-      }
-
-      let targetUsername = null;
-      if (typeof parsed.target_username === 'string') {
-        const cleaned = parsed.target_username.trim();
-        if (cleaned && /^@?[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
-          targetUsername = cleaned.startsWith('@') ? cleaned : `@${cleaned}`;
-        }
-      }
-
-      return {
-        is_vacancy: Boolean(parsed.is_vacancy),
-        is_relevant: Boolean(parsed.is_relevant),
-        target_username: targetUsername,
-        reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : '',
-        cover_letter: typeof parsed.cover_letter === 'string' ? parsed.cover_letter.trim() : '',
-      };
+      const { result, modelUsed } = await fetchWithRoundRobin(config.geminiApiKey, payload, config.portfolioUrl);
+      console.log(`[AI] ✓ "${modelUsed}" — is_vacancy=${result.is_vacancy}, is_relevant=${result.is_relevant}, reason="${result.reason}"`);
+      return result;
     } finally {
-      lastAiCallFinishedAt = Date.now();
+      lastCallFinishedAt = Date.now();
     }
   });
 
-  // Keep queue alive even if one request fails
+  // Keep queue alive even if this task throws
   aiQueue = task.catch(() => {});
   return task;
 }

@@ -136,7 +136,12 @@ export function loadConfig({ authOnly = false } = {}) {
     rejectedThreadId,
 
     geminiApiKey,
-    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash-lite',
+    geminiModels: (process.env.GEMINI_MODELS?.trim() || 'gemini-3.5-flash,gemini-3.5-flash-lite')
+      .split(',')
+      .map((m) => m.trim())
+      .filter(Boolean),
+    // Legacy single-model field kept for reference but not used in ai.js
+    geminiModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash',
     portfolioUrl: process.env.PORTFOLIO_URL?.trim() || 'https://github.com/your-username',
 
     port: parseIntEnv(process.env.PORT, 3000, 'PORT'),
