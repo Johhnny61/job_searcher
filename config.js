@@ -145,6 +145,8 @@ export function loadConfig({ authOnly = false } = {}) {
     minDelayMs,
     maxDelayMs,
     historyTtlDays: parseIntEnv(process.env.HISTORY_TTL_DAYS, 7, 'HISTORY_TTL_DAYS'),
+    historyScanLimit: parseIntEnv(process.env.HISTORY_SCAN_LIMIT, 30, 'HISTORY_SCAN_LIMIT'),
+    historyScanMaxAgeHours: parseIntEnv(process.env.HISTORY_SCAN_MAX_AGE_HOURS, 24, 'HISTORY_SCAN_MAX_AGE_HOURS'),
     minMessageLength: parseIntEnv(process.env.MIN_MESSAGE_LENGTH, 40, 'MIN_MESSAGE_LENGTH'),
     maxMessageLength: parseIntEnv(process.env.MAX_MESSAGE_LENGTH, 2500, 'MAX_MESSAGE_LENGTH'),
     peerFloodCooldownHours: parseIntEnv(process.env.PEER_FLOOD_COOLDOWN_HOURS, 12, 'PEER_FLOOD_COOLDOWN_HOURS'),

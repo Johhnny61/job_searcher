@@ -154,6 +154,176 @@ async function authenticateClient(client, sessionFile, hasSavedSession) {
   console.log('');
 }
 
+/**
+ * Evaluates a single Telegram message (from live updates or chat history)
+ * and sends a vacancy card if it passes all filters and AI analysis.
+ * @returns {Promise<boolean>} true if Gemini AI was called (for optional pacing)
+ */
+async function handleVacancyMessage({
+  message,
+  chatId,
+  chatMeta,
+  config,
+  storage,
+  meId,
+  canonicalReportChatId,
+}) {
+  if (!message || !message.message) return false;
+
+  const text = message.message.trim();
+
+  // 1. Ignore own messages
+  if (message.out) return false;
+
+  const sender = await message.getSender().catch(() => null);
+  const senderId = message.senderId ? String(message.senderId) : sender?.id ? String(sender.id) : null;
+
+  if (senderId === meId) return false;
+
+  // 2. Ignore bots
+  if (sender?.bot) return false;
+
+  // 3. Length check
+  if (text.length < config.minMessageLength || text.length > config.maxMessageLength) {
+    return false;
+  }
+
+  // 4. Stop-words check (self-promotion filter)
+  const matchedStopWord = findStopWord(text);
+  if (matchedStopWord) {
+    console.log(`[Filter] Пропущено по стоп-слову ("${matchedStopWord}") в чате "${chatMeta.title}"`);
+    return false;
+  }
+
+  // 5. History deduplication check (hash + user)
+  const textHash = hashText(text);
+  if (storage.isHashProcessed(textHash)) {
+    return false;
+  }
+
+  const mentionedUsernames = extractUsernames(text);
+  if (storage.isUserContacted({ senderId, usernames: mentionedUsernames })) {
+    return false;
+  }
+
+  // 6. AI analysis via Gemini
+  console.log(`[AI] Анализ поста (${text.length} симв.) из "${chatMeta.title}"...`);
+  const analysis = await analyzeVacancy({ text, config });
+  storage.markHashProcessed(textHash);
+
+  console.log(
+    `[AI] Результат: is_vacancy=${analysis.is_vacancy}, is_relevant=${analysis.is_relevant}, ` +
+      `target=${analysis.target_username || 'author'}, reason="${analysis.reason}"`
+  );
+
+  if (!analysis.is_vacancy || !analysis.is_relevant || !analysis.cover_letter) {
+    return true;
+  }
+
+  if (
+    analysis.target_username &&
+    storage.isUserContacted({ senderId: null, usernames: [analysis.target_username] })
+  ) {
+    console.log(`[Filter] Контакт ${analysis.target_username} уже получал отклик ранее, пропуск.`);
+    return true;
+  }
+
+  // 7. Save pending vacancy and send interactive card with buttons
+  const contactLabel = analysis.target_username
+    ? analysis.target_username
+    : sender?.username
+      ? `@${sender.username}`
+      : senderId
+        ? `tg://user?id=${senderId}`
+        : 'неизвестно';
+
+  const vacancyId = crypto.randomBytes(6).toString('hex');
+  const vacancy = {
+    text,
+    senderId,
+    senderUsername: sender?.username || null,
+    contactLabel,
+    chatId,
+    chatTitle: chatMeta.title,
+    chatUsername: chatMeta.username,
+    messageId: message.id,
+    analysis,
+    dmSent: false,
+    dmStatusText: '',
+  };
+
+  storage.savePendingVacancy(vacancyId, vacancy);
+
+  await sendVacancyCard({
+    botToken: config.botToken,
+    chatId: canonicalReportChatId,
+    threadId: config.reportThreadId,
+    vacancyId,
+    vacancy,
+  });
+
+  console.log(`[BotAPI] Карточка вакансии #${vacancyId} отправлена в группу.`);
+  return true;
+}
+
+/**
+ * Scans recent message history across all target chats on startup.
+ */
+async function scanTargetChatsHistory({
+  client,
+  targetChatMap,
+  config,
+  storage,
+  meId,
+  canonicalReportChatId,
+}) {
+  if (config.historyScanLimit <= 0) {
+    console.log('[History] Сканирование истории отключено (HISTORY_SCAN_LIMIT <= 0).');
+    return;
+  }
+
+  const minTimestampSec = Math.floor(Date.now() / 1000) - config.historyScanMaxAgeHours * 3600;
+  console.log(
+    `[History] Запуск сканирования истории: до ${config.historyScanLimit} сообщений за последние ${config.historyScanMaxAgeHours}ч в ${targetChatMap.size} чатах...`
+  );
+
+  let aiCalls = 0;
+  for (const [chatId, chatMeta] of targetChatMap.entries()) {
+    try {
+      const messages = await client.getMessages(chatMeta.entity, { limit: config.historyScanLimit });
+      // Process chronologically (oldest to newest) within the time window
+      const recentMessages = [...messages]
+        .reverse()
+        .filter((msg) => typeof msg?.date === 'number' && msg.date >= minTimestampSec);
+
+      for (const message of recentMessages) {
+        try {
+          const usedAi = await handleVacancyMessage({
+            message,
+            chatId,
+            chatMeta,
+            config,
+            storage,
+            meId,
+            canonicalReportChatId,
+          });
+          if (usedAi) {
+            aiCalls += 1;
+            // Gentle pacing to avoid Gemini rate-limit spikes on startup
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+        } catch (err) {
+          console.error(`[History] Ошибка анализа сообщения ${message?.id} в "${chatMeta.title}":`, err.message);
+        }
+      }
+    } catch (err) {
+      console.error(`[History] Не удалось прочитать историю чата "${chatMeta.title}":`, err.message);
+    }
+  }
+
+  console.log(`[History] Сканирование истории завершено (проанализировано через ИИ: ${aiCalls}).`);
+}
+
 async function main() {
   const isAuthOnly = process.argv.includes('--auth');
   const config = loadConfig({ authOnly: isAuthOnly });
@@ -190,6 +360,7 @@ async function main() {
       targetChatMap.set(peerId, {
         title: entity.title || entity.username || chatRef,
         username: entity.username || null,
+        entity,
       });
       console.log(`[Chats] Отслеживается чат: "${entity.title || chatRef}" (peerId=${peerId})`);
     } catch (err) {
@@ -224,114 +395,34 @@ async function main() {
   client.addEventHandler(async (event) => {
     try {
       const message = event.message;
-      if (!message || !message.message) return;
-
-      const chatId = message.chatId ? String(message.chatId) : null;
+      const chatId = message?.chatId ? String(message.chatId) : null;
       if (!chatId || !targetChatMap.has(chatId)) return;
 
-      const chatMeta = targetChatMap.get(chatId);
-      const text = message.message.trim();
-
-      // 1. Ignore own messages
-      if (message.out) return;
-
-      const sender = await message.getSender().catch(() => null);
-      const senderId = message.senderId ? String(message.senderId) : sender?.id ? String(sender.id) : null;
-
-      if (senderId === meId) return;
-
-      // 2. Ignore bots
-      if (sender?.bot) return;
-
-      // 3. Length check
-      if (text.length < config.minMessageLength || text.length > config.maxMessageLength) {
-        return;
-      }
-
-      // 4. Stop-words check (self-promotion filter)
-      const matchedStopWord = findStopWord(text);
-      if (matchedStopWord) {
-        console.log(`[Filter] Пропущено по стоп-слову ("${matchedStopWord}") в чате "${chatMeta.title}"`);
-        return;
-      }
-
-      // 5. History deduplication check (hash + user)
-      const textHash = hashText(text);
-      if (storage.isHashProcessed(textHash)) {
-        console.log(`[Filter] Дубль текста (hash=${textHash.slice(0, 8)}...) в чате "${chatMeta.title}"`);
-        return;
-      }
-
-      const mentionedUsernames = extractUsernames(text);
-      if (storage.isUserContacted({ senderId, usernames: mentionedUsernames })) {
-        console.log(`[Filter] Пользователь уже получал отклик ранее, пропуск.`);
-        return;
-      }
-
-      // 6. AI analysis via Gemini
-      console.log(`[AI] Анализ поста (${text.length} симв.) из "${chatMeta.title}"...`);
-      const analysis = await analyzeVacancy({ text, config });
-      storage.markHashProcessed(textHash);
-
-      console.log(
-        `[AI] Результат: is_vacancy=${analysis.is_vacancy}, is_relevant=${analysis.is_relevant}, ` +
-          `target=${analysis.target_username || 'author'}, reason="${analysis.reason}"`
-      );
-
-      if (!analysis.is_vacancy || !analysis.is_relevant || !analysis.cover_letter) {
-        return;
-      }
-
-      // Re-check extracted target_username against contactedUsers
-      if (
-        analysis.target_username &&
-        storage.isUserContacted({ senderId: null, usernames: [analysis.target_username] })
-      ) {
-        console.log(`[Filter] Контакт ${analysis.target_username} уже получал отклик ранее, пропуск.`);
-        return;
-      }
-
-      // 7. Save pending vacancy and send interactive card with buttons to incoming topic
-      const contactLabel = analysis.target_username
-        ? analysis.target_username
-        : sender?.username
-          ? `@${sender.username}`
-          : senderId
-            ? `tg://user?id=${senderId}`
-            : 'неизвестно';
-
-      const vacancyId = crypto.randomBytes(6).toString('hex');
-      const vacancy = {
-        text,
-        senderId,
-        senderUsername: sender?.username || null,
-        contactLabel,
+      await handleVacancyMessage({
+        message,
         chatId,
-        chatTitle: chatMeta.title,
-        chatUsername: chatMeta.username,
-        messageId: message.id,
-        analysis,
-        dmSent: false,
-        dmStatusText: '',
-      };
-
-      storage.savePendingVacancy(vacancyId, vacancy);
-
-      await sendVacancyCard({
-        botToken: config.botToken,
-        chatId: canonicalReportChatId,
-        threadId: config.reportThreadId,
-        vacancyId,
-        vacancy,
+        chatMeta: targetChatMap.get(chatId),
+        config,
+        storage,
+        meId,
+        canonicalReportChatId,
       });
-
-      console.log(`[BotAPI] Карточка вакансии #${vacancyId} отправлена в группу.`);
     } catch (err) {
       console.error('[Handler] Ошибка обработки сообщения:', err.message);
     }
   }, new NewMessage({}));
 
   console.log('[Bot] Userbot запущен и слушает новые сообщения...');
+
+  // Scan recent history in background so HTTP healthcheck stays responsive immediately
+  scanTargetChatsHistory({
+    client,
+    targetChatMap,
+    config,
+    storage,
+    meId,
+    canonicalReportChatId,
+  }).catch((err) => console.error('[History] Критическая ошибка сканирования:', err));
 
   const shutdown = async (signal) => {
     console.log(`\n[Bot] Получен сигнал ${signal}, завершение работы...`);
