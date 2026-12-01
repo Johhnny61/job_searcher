@@ -425,6 +425,7 @@ async function main() {
     const [, rawValue = ''] = historyCheckArg.split('=');
     config.historyCheck = parseBooleanEnv(rawValue, config.historyCheck, '--history_check');
   }
+  console.log(`[Config] HISTORY_CHECK=${config.historyCheck}`);
 
   const storage = new HistoryStorage(config.historyFile, {
     ttlDays: config.historyTtlDays,
@@ -490,11 +491,17 @@ async function main() {
     storage,
   });
 
+  const listenStartedAtSec = Math.floor(Date.now() / 1000) - 5;
+
   client.addEventHandler(async (event) => {
     try {
       const message = event.message;
       const chatId = message?.chatId ? String(message.chatId) : null;
       if (!chatId || !targetChatMap.has(chatId)) return;
+
+      if (!config.historyCheck && typeof message?.date === 'number' && message.date < listenStartedAtSec) {
+        return;
+      }
 
       await handleVacancyMessage({
         message,

@@ -54,7 +54,7 @@ export function parseBooleanEnv(raw, defaultValue, name) {
   if (raw === undefined || raw.trim() === '') {
     return defaultValue;
   }
-  const normalized = raw.trim().toLowerCase();
+  const normalized = raw.trim().replace(/^['"]|['"]$/g, '').toLowerCase();
   if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
     return true;
   }
