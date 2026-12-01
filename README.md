@@ -66,4 +66,8 @@
 npm start
 ```
 
+Перед запуском можно управлять анализом старых сообщений через параметр `HISTORY_CHECK` (или `history_check`) в `.env`, либо флагом при запуске:
+- `HISTORY_CHECK=true` (по умолчанию) — при старте сканирует последние сообщения из `TARGET_CHATS` (в пределах `HISTORY_SCAN_LIMIT` и `HISTORY_SCAN_MAX_AGE_HOURS`) и затем ждёт новые;
+- `HISTORY_CHECK=false` (или `npm start -- --history_check=false`) — пропускает старые сообщения и ждёт только новые.
+
 Бот запустит HTTP-сервер на `http://0.0.0.0:3000` (отвечает `200 OK` с JSON `{ "status": "ok", "uptimeSeconds": ... }`) и начнет слушать новые сообщения в `TARGET_CHATS`.

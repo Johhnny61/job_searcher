@@ -9,7 +9,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { NewMessage } from 'telegram/events/index.js';
 import { getPeerId } from 'telegram/Utils.js';
 
-import { loadConfig } from './config.js';
+import { loadConfig, parseBooleanEnv } from './config.js';
 import { HistoryStorage, hashText, normalizeText } from './storage.js';
 import { analyzeVacancy } from './ai.js';
 import { extractUsernames } from './sender.js';
@@ -364,6 +364,11 @@ async function scanTargetChatsHistory({
   meId,
   canonicalReportChatId,
 }) {
+  if (!config.historyCheck) {
+    console.log('[History] Сканирование истории отключено (HISTORY_CHECK=false).');
+    return;
+  }
+
   if (config.historyScanLimit <= 0) {
     console.log('[History] Сканирование истории отключено (HISTORY_SCAN_LIMIT <= 0).');
     return;
@@ -412,6 +417,14 @@ async function scanTargetChatsHistory({
 async function main() {
   const isAuthOnly = process.argv.includes('--auth');
   const config = loadConfig({ authOnly: isAuthOnly });
+
+  const historyCheckArg = process.argv.find(
+    (arg) => arg.startsWith('--history_check=') || arg.startsWith('--history-check=')
+  );
+  if (historyCheckArg) {
+    const [, rawValue = ''] = historyCheckArg.split('=');
+    config.historyCheck = parseBooleanEnv(rawValue, config.historyCheck, '--history_check');
+  }
 
   const storage = new HistoryStorage(config.historyFile, {
     ttlDays: config.historyTtlDays,
@@ -499,15 +512,19 @@ async function main() {
 
   console.log('[Bot] Userbot запущен и слушает новые сообщения...');
 
-  // Scan recent history in background so HTTP healthcheck stays responsive immediately
-  scanTargetChatsHistory({
-    client,
-    targetChatMap,
-    config,
-    storage,
-    meId,
-    canonicalReportChatId,
-  }).catch((err) => console.error('[History] Критическая ошибка сканирования:', err));
+  if (config.historyCheck) {
+    // Scan recent history in background so HTTP healthcheck stays responsive immediately
+    scanTargetChatsHistory({
+      client,
+      targetChatMap,
+      config,
+      storage,
+      meId,
+      canonicalReportChatId,
+    }).catch((err) => console.error('[History] Критическая ошибка сканирования:', err));
+  } else {
+    console.log('[History] Анализ старых сообщений отключен (HISTORY_CHECK=false). Ожидание только новых сообщений.');
+  }
 
   const shutdown = async (signal) => {
     console.log(`\n[Bot] Получен сигнал ${signal}, завершение работы...`);

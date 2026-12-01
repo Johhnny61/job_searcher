@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 
+const preDotenvLowerHistoryCheck =
+  process.env.HISTORY_CHECK === undefined && process.env.history_check !== undefined
+    ? process.env.history_check
+    : undefined;
+
 dotenv.config();
 
 /**
@@ -36,6 +41,27 @@ function parseIntEnv(raw, defaultValue, name) {
     throw new Error(`Invalid integer value for ${name}: "${raw}"`);
   }
   return parsed;
+}
+
+/**
+ * Parses a boolean value ('true'/'false', '1'/'0', 'yes'/'no') with validation and default fallback.
+ * @param {string | undefined} raw
+ * @param {boolean} defaultValue
+ * @param {string} name
+ * @returns {boolean}
+ */
+export function parseBooleanEnv(raw, defaultValue, name) {
+  if (raw === undefined || raw.trim() === '') {
+    return defaultValue;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  throw new Error(`Invalid boolean value for ${name}: "${raw}" (expected true or false)`);
 }
 
 /**
@@ -121,6 +147,13 @@ export function loadConfig({ authOnly = false } = {}) {
     throw new Error(`Invalid delay range: MIN_DELAY_MS=${minDelayMs}, MAX_DELAY_MS=${maxDelayMs}`);
   }
 
+  const historyCheckRaw =
+    preDotenvLowerHistoryCheck !== undefined
+      ? preDotenvLowerHistoryCheck
+      : process.env.HISTORY_CHECK?.trim()
+        ? process.env.HISTORY_CHECK
+        : process.env.history_check;
+
   return {
     apiId,
     apiHash,
@@ -150,6 +183,7 @@ export function loadConfig({ authOnly = false } = {}) {
     minDelayMs,
     maxDelayMs,
     historyTtlDays: parseIntEnv(process.env.HISTORY_TTL_DAYS, 7, 'HISTORY_TTL_DAYS'),
+    historyCheck: parseBooleanEnv(historyCheckRaw, true, 'HISTORY_CHECK'),
     historyScanLimit: parseIntEnv(process.env.HISTORY_SCAN_LIMIT, 30, 'HISTORY_SCAN_LIMIT'),
     historyScanMaxAgeHours: parseIntEnv(process.env.HISTORY_SCAN_MAX_AGE_HOURS, 24, 'HISTORY_SCAN_MAX_AGE_HOURS'),
     minMessageLength: parseIntEnv(process.env.MIN_MESSAGE_LENGTH, 40, 'MIN_MESSAGE_LENGTH'),
